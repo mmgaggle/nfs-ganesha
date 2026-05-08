@@ -83,6 +83,18 @@ else (NOT RGWLIB)
   else(RGW_MOUNT2)
     set(USE_FSAL_RGW_MOUNT2 ON)
   endif(NOT RGW_MOUNT2)
+  # librgw 1.3.0 added rgw_mount3 / rgw_set_credentials for STS-issued
+  # temporary credentials. Older librgw still works via rgw_mount2.
+  check_library_exists(rgw rgw_mount3 ${RGW_LIBRARY_DIR} RGW_MOUNT3)
+  if(RGW_MOUNT3)
+    set(USE_FSAL_RGW_MOUNT3 ON)
+    set(USE_FSAL_RGW_SET_CREDENTIALS ON)
+  endif(RGW_MOUNT3)
+  # librgw 1.4.0 added rgw_assume_role for in-process role assumption.
+  check_library_exists(rgw rgw_assume_role ${RGW_LIBRARY_DIR} RGW_ASSUME_ROLE)
+  if(RGW_ASSUME_ROLE)
+    set(USE_FSAL_RGW_ASSUME_ROLE ON)
+  endif(RGW_ASSUME_ROLE)
   check_library_exists(rgw rgw_getxattrs ${RGW_LIBRARY_DIR} RGW_XATTRS)
   if(NOT RGW_XATTRS)
     message("Cannot find xattrs")

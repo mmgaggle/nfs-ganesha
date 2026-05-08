@@ -53,6 +53,27 @@ static void release(struct fsal_export *export_pub)
 	struct rgw_export *export =
 		container_of(export_pub, struct rgw_export, export);
 
+#ifdef USE_FSAL_RGW_ASSUME_ROLE
+	/* Stop the STS refresh thread before umount so it can't fire a
+	 * rgw_set_credentials against an unmounted rgw_fs. */
+	if (export->sts_refresh_thread_running) {
+		PTHREAD_MUTEX_lock(&export->sts_mtx);
+		export->sts_shutdown = true;
+		pthread_cond_signal(&export->sts_cv);
+		PTHREAD_MUTEX_unlock(&export->sts_mtx);
+		(void)pthread_join(export->sts_refresh_thread, NULL);
+		PTHREAD_MUTEX_destroy(&export->sts_mtx);
+		pthread_cond_destroy(&export->sts_cv);
+		export->sts_refresh_thread_running = false;
+	}
+	gsh_free(export->sts_access_key);
+	gsh_free(export->sts_secret_key);
+	gsh_free(export->sts_session_token);
+	export->sts_access_key = NULL;
+	export->sts_secret_key = NULL;
+	export->sts_session_token = NULL;
+#endif
+
 	int rc = rgw_umount(export->rgw_fs, RGW_UMOUNT_FLAG_NONE);
 
 	assert(rc == 0);

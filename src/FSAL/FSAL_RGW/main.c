@@ -86,6 +86,8 @@ static struct config_item rgw_items[] = {
 	CONF_ITEM_STR("cluster", 1, MAXPATHLEN, NULL, rgw_fsal_module, cluster),
 	CONF_ITEM_STR("init_args", 1, MAXPATHLEN, NULL, rgw_fsal_module,
 		      init_args),
+	CONF_ITEM_STR("sts_endpoint", 1, MAXENDPOINTLEN, NULL,
+		      rgw_fsal_module, sts_endpoint),
 	CONF_ITEM_MODE("umask", 0, rgw_fsal_module, fsal.fs_info.umask),
 	CONFIG_EOL
 };
@@ -155,6 +157,19 @@ static struct config_item export_params[] = {
 		      rgw_access_key_id),
 	CONF_MAND_STR("secret_access_key", 0, MAXSECRETLEN, NULL, rgw_export,
 		      rgw_secret_access_key),
+	/* Optional STS / role-assumption configuration. When role_arn is
+	 * set, access_key_id/secret_access_key above act as the bootstrap
+	 * credentials used to call sts:AssumeRole; the issued temporary
+	 * credentials are passed to librgw via rgw_mount3. */
+	CONF_ITEM_STR("role_arn", 0, MAXARNLEN, NULL, rgw_export,
+		      rgw_role_arn),
+	CONF_ITEM_STR("role_session_name", 0, MAXSESSIONLEN, NULL,
+		      rgw_export, rgw_role_session_name),
+	/* How long before token expiry to call AssumeRole again. Default
+	 * 600 (i.e. refresh 10 minutes before the typical 1-hour STS
+	 * session expires). */
+	CONF_ITEM_UI32("refresh_interval_seconds", 60, 3600, 600,
+		       rgw_export, rgw_refresh_interval_seconds),
 	CONFIG_EOL
 };
 
@@ -216,6 +231,128 @@ static void rgw_split_path(char *buf, char **bucket_out, char **prefix_out)
 
 	*prefix_out = p;
 }
+
+#ifdef USE_FSAL_RGW_ASSUME_ROLE
+/* Refresh-thread loop. Sleeps until refresh_interval_seconds before the
+ * cached STS expiration, calls rgw_assume_role to mint a new session,
+ * and rgw_set_credentials to swap them in on the live rgw_fs. Wakes
+ * early on shutdown via the condvar.  Logs and retries on transient
+ * failures with a backoff so a misconfigured role doesn't hot-loop. */
+static void *rgw_sts_refresh_loop(void *arg)
+{
+	struct rgw_export *export = arg;
+	const char *session_name = export->rgw_role_session_name;
+	uint32_t backoff = 5;
+
+	if (session_name == NULL || *session_name == '\0') {
+		session_name = "ganesha-fsal-rgw";
+	}
+	while (true) {
+		struct timespec wakeup;
+		struct rgw_sts_credentials new_creds;
+		time_t now;
+		long wait_secs;
+		int rc;
+
+		PTHREAD_MUTEX_lock(&export->sts_mtx);
+		if (export->sts_shutdown) {
+			PTHREAD_MUTEX_unlock(&export->sts_mtx);
+			break;
+		}
+		now = time(NULL);
+		wait_secs = (long)(export->sts_expiration -
+				   export->rgw_refresh_interval_seconds - now);
+		if (wait_secs < 1) {
+			wait_secs = 1;
+		}
+		clock_gettime(CLOCK_REALTIME, &wakeup);
+		wakeup.tv_sec += wait_secs;
+		(void)pthread_cond_timedwait(&export->sts_cv,
+					     &export->sts_mtx, &wakeup);
+		if (export->sts_shutdown) {
+			PTHREAD_MUTEX_unlock(&export->sts_mtx);
+			break;
+		}
+		PTHREAD_MUTEX_unlock(&export->sts_mtx);
+
+		memset(&new_creds, 0, sizeof(new_creds));
+		rc = rgw_assume_role(RGWFSM.rgw,
+				     export->rgw_user_id,
+				     export->rgw_access_key_id,
+				     export->rgw_secret_access_key,
+				     export->rgw_role_arn,
+				     session_name,
+				     /*duration=*/0,
+				     &new_creds,
+				     RGW_ASSUME_ROLE_FLAG_NONE);
+		if (rc < 0) {
+			LogWarn(COMPONENT_FSAL,
+				"STS refresh: AssumeRole failed for role=%s rc=%d; retrying in %us",
+				export->rgw_role_arn, rc, backoff);
+			PTHREAD_MUTEX_lock(&export->sts_mtx);
+			if (!export->sts_shutdown) {
+				clock_gettime(CLOCK_REALTIME, &wakeup);
+				wakeup.tv_sec += backoff;
+				(void)pthread_cond_timedwait(
+					&export->sts_cv, &export->sts_mtx,
+					&wakeup);
+			}
+			PTHREAD_MUTEX_unlock(&export->sts_mtx);
+			if (backoff < 60) {
+				backoff *= 2;
+			}
+			continue;
+		}
+		backoff = 5;
+
+		rc = rgw_set_credentials(export->rgw_fs, export->rgw_user_id,
+					 new_creds.access_key_id,
+					 new_creds.secret_access_key,
+					 new_creds.session_token,
+					 RGW_SET_CREDENTIALS_FLAG_NONE);
+		if (rc < 0) {
+			LogWarn(COMPONENT_FSAL,
+				"STS refresh: rgw_set_credentials failed rc=%d; will retry",
+				rc);
+			continue;
+		}
+		PTHREAD_MUTEX_lock(&export->sts_mtx);
+		gsh_free(export->sts_access_key);
+		gsh_free(export->sts_secret_key);
+		gsh_free(export->sts_session_token);
+		export->sts_access_key = gsh_strdup(new_creds.access_key_id);
+		export->sts_secret_key = gsh_strdup(new_creds.secret_access_key);
+		export->sts_session_token = gsh_strdup(new_creds.session_token);
+		export->sts_expiration =
+			rgw_iso8601_to_time(new_creds.expiration);
+		PTHREAD_MUTEX_unlock(&export->sts_mtx);
+		LogInfo(COMPONENT_FSAL,
+			"STS refresh: rotated credentials for role=%s exp=%s",
+			export->rgw_role_arn, new_creds.expiration);
+	}
+	return NULL;
+}
+
+static int rgw_sts_refresh_start(struct rgw_export *export)
+{
+	int rc;
+
+	PTHREAD_MUTEX_init(&export->sts_mtx, NULL);
+	pthread_cond_init(&export->sts_cv, NULL);
+	export->sts_shutdown = false;
+	rc = pthread_create(&export->sts_refresh_thread, NULL,
+			    rgw_sts_refresh_loop, export);
+	if (rc != 0) {
+		PTHREAD_MUTEX_destroy(&export->sts_mtx);
+		pthread_cond_destroy(&export->sts_cv);
+		LogCrit(COMPONENT_FSAL,
+			"Failed to start STS refresh thread (errno=%d)", rc);
+		return -rc;
+	}
+	export->sts_refresh_thread_running = true;
+	return 0;
+}
+#endif /* USE_FSAL_RGW_ASSUME_ROLE */
 
 static fsal_status_t create_export(struct fsal_module *module_in,
 				   void *parse_node,
@@ -334,31 +471,90 @@ static fsal_status_t create_export(struct fsal_module *module_in,
 		rgw_split_path(path_buf, &bucket, &prefix);
 	}
 
-#ifdef USE_FSAL_RGW_MOUNT2
+	/* If RoleArn is set, the user_id/access_key_id/secret_access_key in
+	 * the export config are bootstrap credentials. Call sts:AssumeRole
+	 * (in-process via librgw) and use the issued temporary credentials
+	 * for the actual mount. The bootstrap creds are not handed to
+	 * librgw -- only the STS-issued session is. */
+	const char *mount_uid = export->rgw_user_id;
+	const char *mount_ak = export->rgw_access_key_id;
+	const char *mount_sk = export->rgw_secret_access_key;
+	const char *mount_session_token = NULL;
+#ifdef USE_FSAL_RGW_ASSUME_ROLE
+	struct rgw_sts_credentials sts_creds;
+
+	if (export->rgw_role_arn != NULL && *export->rgw_role_arn) {
+		const char *session_name = export->rgw_role_session_name;
+
+		if (session_name == NULL || *session_name == '\0') {
+			session_name = "ganesha-fsal-rgw";
+		}
+		memset(&sts_creds, 0, sizeof(sts_creds));
+		rc = rgw_assume_role(RGWFSM.rgw,
+				     export->rgw_user_id,
+				     export->rgw_access_key_id,
+				     export->rgw_secret_access_key,
+				     export->rgw_role_arn,
+				     session_name,
+				     /*duration=*/0,
+				     &sts_creds,
+				     RGW_ASSUME_ROLE_FLAG_NONE);
+		if (rc < 0) {
+			LogCrit(COMPONENT_FSAL,
+				"AssumeRole failed for export %s role=%s rc=%d",
+				CTX_FULLPATH(op_ctx), export->rgw_role_arn, rc);
+			status = rgw2fsal_error(rc);
+			goto error;
+		}
+		export->sts_access_key = gsh_strdup(sts_creds.access_key_id);
+		export->sts_secret_key = gsh_strdup(sts_creds.secret_access_key);
+		export->sts_session_token = gsh_strdup(sts_creds.session_token);
+		export->sts_expiration =
+			rgw_iso8601_to_time(sts_creds.expiration);
+		LogInfo(COMPONENT_FSAL,
+			"AssumeRole ok for export %s role=%s session=%s exp=%s",
+			CTX_FULLPATH(op_ctx), export->rgw_role_arn,
+			session_name, sts_creds.expiration);
+		mount_ak = export->sts_access_key;
+		mount_sk = export->sts_secret_key;
+		mount_session_token = export->sts_session_token;
+	}
+#else
+	if (export->rgw_role_arn != NULL && *export->rgw_role_arn) {
+		LogCrit(COMPONENT_FSAL,
+			"role_arn set but FSAL_RGW was built against librgw "
+			"without rgw_assume_role (need >=1.4.0)");
+		status.major = ERR_FSAL_INVAL;
+		goto error;
+	}
+#endif
+
+#ifdef USE_FSAL_RGW_MOUNT3
+	/* Always go through rgw_mount3.  When mount_session_token is NULL
+	 * it behaves identically to rgw_mount2; when set, librgw decodes
+	 * and validates the STS token at mount. */
+	rgw_status = rgw_mount3(RGWFSM.rgw, mount_uid, mount_ak, mount_sk,
+				mount_session_token,
+				bucket != NULL ? bucket : "/",
+				&export->rgw_fs, RGW_MOUNT_FLAG_NONE);
+#elif defined(USE_FSAL_RGW_MOUNT2)
 	/* mount2 lets us root the librgw fs at a specific bucket so that
 	 * account-owned buckets work without depending on the user's bucket
 	 * list (which is empty for an account root user — accounts own
-	 * buckets, users do not).
-	 */
+	 * buckets, users do not). */
 	if (bucket != NULL) {
-		rgw_status = rgw_mount2(RGWFSM.rgw, export->rgw_user_id,
-					export->rgw_access_key_id,
-					export->rgw_secret_access_key,
+		rgw_status = rgw_mount2(RGWFSM.rgw, mount_uid, mount_ak, mount_sk,
 					bucket, &export->rgw_fs,
 					RGW_MOUNT_FLAG_NONE);
 	} else {
-		rgw_status = rgw_mount(RGWFSM.rgw, export->rgw_user_id,
-				       export->rgw_access_key_id,
-				       export->rgw_secret_access_key,
+		rgw_status = rgw_mount(RGWFSM.rgw, mount_uid, mount_ak, mount_sk,
 				       &export->rgw_fs, RGW_MOUNT_FLAG_NONE);
 	}
 #else
 	/* Without mount2, librgw always roots at the user namespace and we
 	 * resolve bucket/prefix below via rgw_lookup. */
-	rgw_status = rgw_mount(RGWFSM.rgw, export->rgw_user_id,
-			       export->rgw_access_key_id,
-			       export->rgw_secret_access_key, &export->rgw_fs,
-			       RGW_MOUNT_FLAG_NONE);
+	rgw_status = rgw_mount(RGWFSM.rgw, mount_uid, mount_ak, mount_sk,
+			       &export->rgw_fs, RGW_MOUNT_FLAG_NONE);
 #endif
 	if (rgw_status != 0) {
 		status.major = ERR_FSAL_SERVERFAULT;
@@ -464,6 +660,19 @@ static fsal_status_t create_export(struct fsal_module *module_in,
 
 	export->root = handle;
 	export->export.up_ops = up_ops;
+
+#ifdef USE_FSAL_RGW_ASSUME_ROLE
+	/* Spawn the refresh thread now that the mount is fully set up.
+	 * Do this last so we never start the thread for an export that
+	 * fails further down. */
+	if (export->rgw_role_arn != NULL && *export->rgw_role_arn) {
+		rc = rgw_sts_refresh_start(export);
+		if (rc < 0) {
+			status = rgw2fsal_error(rc);
+			goto error;
+		}
+	}
+#endif
 
 	gsh_free(path_buf);
 	return status;

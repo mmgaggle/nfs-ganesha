@@ -215,3 +215,26 @@ void deconstruct_handle(struct rgw_handle *obj)
 	fsal_obj_handle_fini(&obj->handle, true);
 	gsh_free(obj);
 }
+
+time_t rgw_iso8601_to_time(const char *iso)
+{
+	struct tm tm;
+	int frac_unused;
+
+	if (iso == NULL || *iso == '\0')
+		return 0;
+
+	memset(&tm, 0, sizeof(tm));
+	/* STS issues YYYY-MM-DDTHH:MM:SS[.frac]Z. We parse the leading
+	 * datetime fields and ignore everything past the seconds field. */
+	if (sscanf(iso, "%4d-%2d-%2dT%2d:%2d:%2d",
+		   &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
+		   &tm.tm_hour, &tm.tm_min, &tm.tm_sec) != 6) {
+		(void)frac_unused;
+		return 0;
+	}
+	tm.tm_year -= 1900;
+	tm.tm_mon -= 1;
+	/* timegm() interprets tm as UTC, which matches the trailing 'Z'. */
+	return timegm(&tm);
+}

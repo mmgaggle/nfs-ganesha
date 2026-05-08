@@ -61,6 +61,10 @@ struct rgw_fsal_module {
 	char *name;
 	char *cluster;
 	char *init_args;
+	/* HTTP(S) endpoint to use when calling sts:AssumeRole for any
+	 * export that has a RoleArn set. Required when at least one export
+	 * uses RoleArn; ignored otherwise. */
+	char *sts_endpoint;
 	librgw_t rgw;
 };
 extern struct rgw_fsal_module RGWFSM;
@@ -70,6 +74,17 @@ extern struct rgw_fsal_module RGWFSM;
 #define MAXUIDLEN 256
 #define MAXKEYLEN 20
 #define MAXSECRETLEN 40
+/* AWS limits role ARNs to 2048 chars; sized to match. */
+#define MAXARNLEN 2048
+/* AWS limits role session names to 64 chars. */
+#define MAXSESSIONLEN 64
+/* AWS limits STS endpoint URLs to <=1024 chars. */
+#define MAXENDPOINTLEN 1024
+/* STS-issued temporary credentials are typically 32-char access key,
+ * 64-char secret, and ~512-char base64 session token. Size generously. */
+#define MAXSTSKEYLEN 64
+#define MAXSTSSECRETLEN 96
+#define MAXSTSTOKENLEN 4096
 
 /**
  * RGW internal export object
@@ -85,8 +100,29 @@ struct rgw_export {
 					   *  the deepest walked prefix dir. */
 	char *rgw_name;
 	char *rgw_user_id;
-	char *rgw_access_key_id;
-	char *rgw_secret_access_key;
+	char *rgw_access_key_id;     /*< bootstrap or permanent access key */
+	char *rgw_secret_access_key; /*< bootstrap or permanent secret */
+
+	/* STS / role-assumption configuration. When rgw_role_arn is set, the
+	 * Access_Key_Id / Secret_Access_Key above are treated as bootstrap
+	 * credentials used to AssumeRole; the STS-issued temporary creds are
+	 * what we hand to librgw via rgw_mount3.
+	 */
+	char *rgw_role_arn;
+	char *rgw_role_session_name;
+	uint32_t rgw_refresh_interval_seconds;
+
+	/* Cached STS-issued credentials and refresh-thread state. Only used
+	 * when rgw_role_arn is set. */
+	char *sts_access_key;
+	char *sts_secret_key;
+	char *sts_session_token;
+	time_t sts_expiration;          /*< absolute, seconds since epoch */
+	pthread_t sts_refresh_thread;
+	bool sts_refresh_thread_running;
+	bool sts_shutdown;
+	pthread_mutex_t sts_mtx;
+	pthread_cond_t sts_cv;
 };
 
 /**
@@ -154,6 +190,11 @@ int construct_handle(struct rgw_export *export,
 void deconstruct_handle(struct rgw_handle *obj);
 
 fsal_status_t rgw2fsal_error(const int errorcode);
+
+/* Parse an ISO 8601 UTC timestamp like "2026-05-09T00:27:47Z" or
+ * "2026-05-09T00:27:47.135185700Z" into seconds-since-epoch.  Returns 0
+ * on parse failure (caller treats that as "no expiration known"). */
+time_t rgw_iso8601_to_time(const char *iso);
 void export_ops_init(struct export_ops *ops);
 void handle_ops_init(struct fsal_obj_ops *ops);
 struct state_t *rgw_alloc_state(struct fsal_export *exp_hdl,
