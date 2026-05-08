@@ -65,7 +65,9 @@ struct rgw_fsal_module {
 };
 extern struct rgw_fsal_module RGWFSM;
 
-#define MAXUIDLEN 32
+/* user_id may be an RGW account-root identity (e.g. an IAM-style ARN), so
+ * size it generously rather than the legacy 32 chars. */
+#define MAXUIDLEN 256
 #define MAXKEYLEN 20
 #define MAXSECRETLEN 40
 
@@ -77,6 +79,10 @@ struct rgw_export {
 	struct fsal_export export; /*< The public export object */
 	struct rgw_fs *rgw_fs; /*< "Opaque" fs handle */
 	struct rgw_handle *root; /*< root handle */
+	struct rgw_file_handle *root_fh; /*< Effective root for this export.
+					   *  Equals rgw_fs->root_fh when no
+					   *  prefix walk was done; otherwise
+					   *  the deepest walked prefix dir. */
 	char *rgw_name;
 	char *rgw_user_id;
 	char *rgw_access_key_id;

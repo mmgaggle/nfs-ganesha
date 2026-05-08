@@ -88,117 +88,39 @@ static fsal_status_t lookup_path(struct fsal_export *export_pub,
 				 struct fsal_obj_handle **pub_handle,
 				 struct fsal_attrlist *attrs_out)
 {
-	/* The 'private' full export handle */
 	struct rgw_export *export =
 		container_of(export_pub, struct rgw_export, export);
-	/* The 'private' full object handle */
 	struct rgw_handle *handle = NULL;
-	/* FSAL status structure */
 	fsal_status_t status = { ERR_FSAL_NO_ERROR, 0 };
-	/* The buffer in which to store stat info */
 	struct stat st;
-	/* Return code from Ceph */
 	int rc;
-	/* temp filehandle */
-	struct rgw_file_handle *rgw_fh;
-	/* bucket name */
-	const char *bucket_name = NULL;
-	/* global directory */
-	const char *global_dir = NULL;
 
 	*pub_handle = NULL;
 
-	/* pattern like "bucket_name/" or "bucket_name/dir/" should be avoid */
-	if (strcmp(path, "/") && !strcmp((path + strlen(path) - 1), "/")) {
-		status.major = ERR_FSAL_INVAL;
-		return status;
-	}
-
-	/* should only be "/" or "bucket_name" or "bucket_name/dir "*/
-	if (strcmp(path, "/") && strchr(path, '/') &&
-	    (strchr(path, '/') - path) > 1) {
-		/* case : "bucket_name/dir" */
-		char *cp_path = strdup(path);
-
-		bucket_name = strsep(&cp_path, "/");
-		global_dir = path + strlen(bucket_name) + 1;
-	} else if (strcmp(path, "/") && strchr(path, '/') &&
-		   (strchr(path, '/') - path) == 0) {
-		/* case : "/bucket_name" */
-		bucket_name = path + 1;
-	} else {
-		/* case : "/" or "bucket_name" */
-		bucket_name = path;
-	}
-
-	/* XXX in FSAL_CEPH, the equivalent code here looks for path == "/"
-	 * and returns the root handle with no extra ref.  That seems
-	 * suspicious, so let RGW figure it out (hopefully, that does not
-	 * leak refs)
+	/* The bucket and any prefix components were resolved at export
+	 * creation time and the deepest file handle is held in
+	 * export->root_fh. lookup_path is only called with the export's own
+	 * Path, so just wrap that handle.
 	 */
-#ifndef USE_FSAL_RGW_MOUNT2
-	if (global_dir == NULL) {
-		rc = rgw_lookup(export->rgw_fs, export->rgw_fs->root_fh,
-				bucket_name, &rgw_fh, NULL, 0,
-				RGW_LOOKUP_FLAG_NONE);
-		if (rc < 0)
-			return rgw2fsal_error(rc);
-	}
-#else
-	if (global_dir == NULL) {
-		rgw_fh = export->rgw_fs->root_fh;
-	}
-#endif
-	if (global_dir != NULL) {
-		/* search fh of bucket */
-		struct rgw_file_handle *rgw_dh;
-
-		rc = rgw_lookup(export->rgw_fs, export->rgw_fs->root_fh,
-				bucket_name, &rgw_dh, NULL, 0,
-				RGW_LOOKUP_FLAG_NONE);
-
-		if (rc < 0)
-			return rgw2fsal_error(rc);
-		/* search fh of global directory */
-		rc = rgw_lookup(export->rgw_fs, rgw_dh, global_dir, &rgw_fh,
-				NULL, 0,
-				RGW_LOOKUP_FLAG_RCB /* XXX why RCB? */);
-		if (rc < 0)
-			return rgw2fsal_error(rc);
-		if (rgw_fh->fh_type == RGW_FS_TYPE_FILE) {
-			/* only directory can be an global fh */
-			status.major = ERR_FSAL_INVAL;
-			return status;
-		}
-	}
-
-	/* get Unix attrs */
-	if (global_dir == NULL) {
-		rc = rgw_getattr(export->rgw_fs, export->rgw_fs->root_fh, &st,
-				 RGW_GETATTR_FLAG_NONE);
-		if (rc < 0) {
-			return rgw2fsal_error(rc);
-		}
-	} else {
-		rc = rgw_getattr(export->rgw_fs, rgw_fh, &st,
-				 RGW_GETATTR_FLAG_NONE);
-		if (rc < 0) {
-			return rgw2fsal_error(rc);
-		}
-	}
-
-#ifndef USE_FSAL_RGW_MOUNT2
-	struct stat st_root;
-
-	/* fixup export fsid */
-	rc = rgw_getattr(export->rgw_fs, export->rgw_fs->root_fh, &st_root,
+	rc = rgw_getattr(export->rgw_fs, export->root_fh, &st,
 			 RGW_GETATTR_FLAG_NONE);
-	if (rc < 0) {
+	if (rc < 0)
 		return rgw2fsal_error(rc);
+
+#ifndef USE_FSAL_RGW_MOUNT2
+	{
+		struct stat st_root;
+
+		/* fixup export fsid */
+		rc = rgw_getattr(export->rgw_fs, export->rgw_fs->root_fh,
+				 &st_root, RGW_GETATTR_FLAG_NONE);
+		if (rc < 0)
+			return rgw2fsal_error(rc);
+		st.st_dev = st_root.st_dev;
 	}
-	st.st_dev = st_root.st_dev;
 #endif
-	(void)construct_handle(export, rgw_fh, &st, &handle);
+
+	(void)construct_handle(export, export->root_fh, &st, &handle);
 
 	*pub_handle = &handle->handle;
 
@@ -206,6 +128,7 @@ static fsal_status_t lookup_path(struct fsal_export *export_pub,
 		posix2fsal_attributes_all(&st, attrs_out);
 	}
 
+	(void)path;
 	return status;
 }
 

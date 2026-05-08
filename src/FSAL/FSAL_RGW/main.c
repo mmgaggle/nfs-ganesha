@@ -167,6 +167,56 @@ static struct config_block export_param_block = {
 	.blk_desc.u.blk.commit = noop_conf_commit
 };
 
+/*
+ * Split an export path into a bucket name (first component) and an optional
+ * prefix (remainder). Returned bucket/prefix point into the caller-owned
+ * rgw_fullpath copy and are not separately allocated.
+ *
+ *   "/"                -> bucket=NULL,    prefix=NULL
+ *   "/bucket"          -> bucket="bucket", prefix=NULL
+ *   "bucket"           -> bucket="bucket", prefix=NULL
+ *   "/bucket/foo"      -> bucket="bucket", prefix="foo"
+ *   "/bucket/foo/bar"  -> bucket="bucket", prefix="foo/bar"
+ *
+ * The caller must NUL-terminate the bucket in the supplied buffer.
+ */
+static void rgw_split_path(char *buf, char **bucket_out, char **prefix_out)
+{
+	char *p = buf;
+	char *slash;
+
+	*bucket_out = NULL;
+	*prefix_out = NULL;
+
+	if (p == NULL || *p == '\0')
+		return;
+
+	/* Skip leading '/'. */
+	while (*p == '/')
+		p++;
+
+	if (*p == '\0')
+		return;
+
+	*bucket_out = p;
+
+	slash = strchr(p, '/');
+	if (slash == NULL)
+		return;
+
+	*slash = '\0';
+	p = slash + 1;
+
+	/* Skip any extra '/'. */
+	while (*p == '/')
+		p++;
+
+	if (*p == '\0')
+		return;
+
+	*prefix_out = p;
+}
+
 static fsal_status_t create_export(struct fsal_module *module_in,
 				   void *parse_node,
 				   struct config_error_type *err_type,
@@ -186,6 +236,11 @@ static fsal_status_t create_export(struct fsal_module *module_in,
 	int rgw_status;
 	/* True if we have called fsal_export_init */
 	bool initialized = false;
+	/* Mutable copy of the export path so we can split it in place. */
+	char *path_buf = NULL;
+	/* Pointers into path_buf produced by rgw_split_path. */
+	char *bucket = NULL;
+	char *prefix = NULL;
 
 	/* once */
 	if (!RGWFSM.rgw) {
@@ -272,33 +327,38 @@ static fsal_status_t create_export(struct fsal_module *module_in,
 
 	initialized = true;
 
-#ifndef USE_FSAL_RGW_MOUNT2
-	rgw_status = rgw_mount(RGWFSM.rgw, export->rgw_user_id,
-			       export->rgw_access_key_id,
-			       export->rgw_secret_access_key, &export->rgw_fs,
-			       RGW_MOUNT_FLAG_NONE);
-#else
-	const char *rgw_fullpath = CTX_FULLPATH(op_ctx);
+	{
+		const char *rgw_fullpath = CTX_FULLPATH(op_ctx);
 
-	if (strcmp(rgw_fullpath, "/") && strchr(rgw_fullpath, '/') &&
-	    (strchr(rgw_fullpath, '/') - rgw_fullpath) > 1) {
-		/* case : "bucket_name/dir" */
+		path_buf = gsh_strdup(rgw_fullpath);
+		rgw_split_path(path_buf, &bucket, &prefix);
+	}
+
+#ifdef USE_FSAL_RGW_MOUNT2
+	/* mount2 lets us root the librgw fs at a specific bucket so that
+	 * account-owned buckets work without depending on the user's bucket
+	 * list (which is empty for an account root user — accounts own
+	 * buckets, users do not).
+	 */
+	if (bucket != NULL) {
+		rgw_status = rgw_mount2(RGWFSM.rgw, export->rgw_user_id,
+					export->rgw_access_key_id,
+					export->rgw_secret_access_key,
+					bucket, &export->rgw_fs,
+					RGW_MOUNT_FLAG_NONE);
+	} else {
 		rgw_status = rgw_mount(RGWFSM.rgw, export->rgw_user_id,
 				       export->rgw_access_key_id,
 				       export->rgw_secret_access_key,
 				       &export->rgw_fs, RGW_MOUNT_FLAG_NONE);
-	} else {
-		/* case : "/" of "bucket_name" or "/bucket_name" */
-		if (strcmp(rgw_fullpath, "/") && strchr(rgw_fullpath, '/') &&
-		    (strchr(rgw_fullpath, '/') - rgw_fullpath) == 0) {
-			rgw_fullpath = rgw_fullpath + 1;
-		}
-		rgw_status = rgw_mount2(RGWFSM.rgw, export->rgw_user_id,
-					export->rgw_access_key_id,
-					export->rgw_secret_access_key,
-					rgw_fullpath, &export->rgw_fs,
-					RGW_MOUNT_FLAG_NONE);
 	}
+#else
+	/* Without mount2, librgw always roots at the user namespace and we
+	 * resolve bucket/prefix below via rgw_lookup. */
+	rgw_status = rgw_mount(RGWFSM.rgw, export->rgw_user_id,
+			       export->rgw_access_key_id,
+			       export->rgw_secret_access_key, &export->rgw_fs,
+			       RGW_MOUNT_FLAG_NONE);
 #endif
 	if (rgw_status != 0) {
 		status.major = ERR_FSAL_SERVERFAULT;
@@ -310,6 +370,61 @@ static fsal_status_t create_export(struct fsal_module *module_in,
 				export->rgw_user_id);
 		}
 		goto error;
+	}
+
+	export->root_fh = export->rgw_fs->root_fh;
+
+#ifndef USE_FSAL_RGW_MOUNT2
+	/* No mount2: descend into the bucket from the user namespace. */
+	if (bucket != NULL) {
+		struct rgw_file_handle *next_fh = NULL;
+
+		rc = rgw_lookup(export->rgw_fs, export->root_fh, bucket,
+				&next_fh, NULL, 0, RGW_LOOKUP_FLAG_NONE);
+		if (rc < 0) {
+			LogCrit(COMPONENT_FSAL,
+				"Unable to look up bucket '%s' for export %s (%d).",
+				bucket, CTX_FULLPATH(op_ctx), rc);
+			status = rgw2fsal_error(rc);
+			goto error;
+		}
+		export->root_fh = next_fh;
+	}
+#endif
+
+	/* Walk any remaining prefix components so the export root presents
+	 * the contents of s3://bucket/<prefix>/ to NFS clients. */
+	if (prefix != NULL) {
+		char *save = NULL;
+		char *component;
+		char *prefix_copy = gsh_strdup(prefix);
+
+		for (component = strtok_r(prefix_copy, "/", &save);
+		     component != NULL;
+		     component = strtok_r(NULL, "/", &save)) {
+			struct rgw_file_handle *next_fh = NULL;
+			struct rgw_file_handle *prev_fh = export->root_fh;
+
+			rc = rgw_lookup(export->rgw_fs, prev_fh, component,
+					&next_fh, NULL, 0,
+					RGW_LOOKUP_FLAG_NONE);
+			if (rc < 0) {
+				LogCrit(COMPONENT_FSAL,
+					"Unable to resolve prefix component '%s' for export %s (%d).",
+					component, CTX_FULLPATH(op_ctx), rc);
+				gsh_free(prefix_copy);
+				status = rgw2fsal_error(rc);
+				goto error;
+			}
+
+			/* Drop the ref on any intermediate fh — only librgw's
+			 * own root and the eventual deepest fh persist. */
+			if (prev_fh != export->rgw_fs->root_fh) {
+				(void)rgw_fh_rele(export->rgw_fs, prev_fh, 0);
+			}
+			export->root_fh = next_fh;
+		}
+		gsh_free(prefix_copy);
 	}
 
 	if (fsal_attach_export(module_in, &export->export.exports) != 0) {
@@ -332,12 +447,14 @@ static fsal_status_t create_export(struct fsal_module *module_in,
 
 	LogDebug(COMPONENT_FSAL, "RGW module export %s.", CTX_FULLPATH(op_ctx));
 
-	rc = rgw_getattr(export->rgw_fs, export->rgw_fs->root_fh, &st,
+	rc = rgw_getattr(export->rgw_fs, export->root_fh, &st,
 			 RGW_GETATTR_FLAG_NONE);
-	if (rc < 0)
-		return rgw2fsal_error(rc);
+	if (rc < 0) {
+		status = rgw2fsal_error(rc);
+		goto error;
+	}
 
-	rc = construct_handle(export, export->rgw_fs->root_fh, &st, &handle);
+	rc = construct_handle(export, export->root_fh, &st, &handle);
 	if (rc < 0) {
 		status = rgw2fsal_error(rc);
 		goto error;
@@ -348,9 +465,11 @@ static fsal_status_t create_export(struct fsal_module *module_in,
 	export->root = handle;
 	export->export.up_ops = up_ops;
 
+	gsh_free(path_buf);
 	return status;
 
 error:
+	gsh_free(path_buf);
 	gsh_free(export);
 
 	if (initialized)

@@ -51,7 +51,12 @@ static void release(struct fsal_obj_handle *obj_hdl)
 		container_of(obj_hdl, struct rgw_handle, handle);
 	struct rgw_export *export = obj->export;
 
-	if (obj->rgw_fh != export->rgw_fs->root_fh) {
+	/* Skip rele for librgw's own root_fh (never refcounted via lookup)
+	 * and for the export's deepest prefix handle, which we hold for the
+	 * lifetime of the export and whose ref will be dropped by rgw_umount.
+	 */
+	if (obj->rgw_fh != export->rgw_fs->root_fh &&
+	    obj->rgw_fh != export->root_fh) {
 		/* release RGW ref */
 		(void)rgw_fh_rele(export->rgw_fs, obj->rgw_fh, 0 /* flags */);
 	}
