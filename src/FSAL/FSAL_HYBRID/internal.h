@@ -196,9 +196,18 @@ fsal_status_t hybrid2fsal_error(int errorcode);
 void construct_handle(struct hybrid_export *export, struct Inode *i,
 		      struct ceph_statx *stx, struct hybrid_handle **obj);
 void deconstruct_handle(struct hybrid_handle *obj);
+/* Parse an ISO 8601 UTC timestamp ("2026-05-09T00:27:47Z") into
+ * seconds-since-epoch.  Returns 0 on parse failure (caller treats that
+ * as "no expiration known" and refreshes conservatively).  Same
+ * semantics as FSAL_RGW::rgw_iso8601_to_time. */
+time_t hybrid_iso8601_to_time(const char *iso);
 
 /* export.c */
 void export_ops_init(struct export_ops *ops);
+fsal_status_t hybrid_create_export(struct fsal_module *module_in,
+				   void *parse_node,
+				   struct config_error_type *err_type,
+				   const struct fsal_up_vector *up_ops);
 
 /* handle.c */
 void handle_ops_init(struct fsal_obj_ops *ops);

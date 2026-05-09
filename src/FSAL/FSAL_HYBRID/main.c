@@ -125,22 +125,8 @@ static fsal_status_t init_config(struct fsal_module *module_in,
 	return fsalstat(ERR_FSAL_NO_ERROR, 0);
 }
 
-/**
- * @brief create_export -- Phase 1 stub.
- *
- * Phase 1.1 will fill this in with libcephfs + librgw bring-up.  For
- * now we reject the export so Ganesha startup fails loudly rather than
- * appearing to succeed.
- */
-static fsal_status_t create_export(struct fsal_module *module_in,
-				   void *parse_node,
-				   struct config_error_type *err_type,
-				   const struct fsal_up_vector *up_ops)
-{
-	LogCrit(COMPONENT_FSAL,
-		"FSAL_HYBRID create_export: not yet implemented (Phase 1.1)");
-	return fsalstat(ERR_FSAL_NOTSUPP, ENOTSUP);
-}
+/* create_export lives in export.c; m_ops gets a thunk that forwards
+ * to it. */
 
 /**
  * @brief Initialize and register the HYBRID FSAL module.
@@ -164,7 +150,7 @@ MODULE_INIT void init(void)
 		return;
 	}
 
-	myself->m_ops.create_export = create_export;
+	myself->m_ops.create_export = hybrid_create_export;
 	myself->m_ops.init_config = init_config;
 
 	handle_ops_init(&HYBRIDFSM.handle_ops);
