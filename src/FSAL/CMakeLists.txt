@@ -47,6 +47,10 @@ if(USE_FSAL_RGW)
   add_subdirectory(FSAL_RGW)
 endif(USE_FSAL_RGW)
 
+if(USE_FSAL_HYBRID)
+  add_subdirectory(FSAL_HYBRID)
+endif(USE_FSAL_HYBRID)
+
 if(USE_FSAL_SAUNAFS)
   add_subdirectory(FSAL_SAUNAFS)
 endif(USE_FSAL_SAUNAFS)

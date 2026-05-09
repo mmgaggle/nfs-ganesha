@@ -310,6 +310,7 @@ goption(USE_FSAL_XFS "build XFS support in VFS FSAL" ON)
 goption(USE_FSAL_GLUSTER "build GLUSTER FSAL shared library" ON)
 goption(USE_FSAL_NULL "build NULL FSAL shared library" ON)
 goption(USE_FSAL_RGW "build RGW FSAL shared library" ON)
+goption(USE_FSAL_HYBRID "build Hybrid (RGW + CephFS) FSAL shared library" OFF)
 goption(USE_FSAL_MEM "build Memory FSAL shared library" ON)
 goption(USE_FSAL_SAUNAFS "build SAUNAFS FSAL shared library" ON)
 
@@ -922,6 +923,26 @@ if(USE_FSAL_RGW)
     set(USE_FSAL_RGW OFF)
   endif(NOT RGW_FOUND)
 endif(USE_FSAL_RGW)
+
+# FSAL_HYBRID = libcephfs + librgw in one FSAL.  Requires both
+# CEPHFS and RGW to be discoverable; we DO NOT require USE_FSAL_CEPH
+# or USE_FSAL_RGW themselves to be on, since hybrid links the two
+# libraries directly and doesn't depend on the sibling FSAL modules.
+gopt_test(USE_FSAL_HYBRID)
+if(USE_FSAL_HYBRID)
+  if(NOT CEPHFS_FOUND)
+    find_package(CEPHFS ${USE_FSAL_HYBRID_REQUIRED})
+  endif(NOT CEPHFS_FOUND)
+  if(NOT RGW_FOUND)
+    find_package(RGW 1.4.0 ${USE_FSAL_HYBRID_REQUIRED})
+  endif(NOT RGW_FOUND)
+  if(NOT CEPHFS_FOUND OR NOT RGW_FOUND)
+    message(WARNING
+      "FSAL_HYBRID needs both libcephfs and librgw (>=1.4.0) at build "
+      "time; one or both are missing.  Disabling HYBRID fsal build.")
+    set(USE_FSAL_HYBRID OFF)
+  endif(NOT CEPHFS_FOUND OR NOT RGW_FOUND)
+endif(USE_FSAL_HYBRID)
 
 gopt_test(USE_FSAL_SAUNAFS)
 
