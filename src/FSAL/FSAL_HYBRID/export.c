@@ -48,12 +48,6 @@
 #define HYBRID_STATX_HANDLE_MASK (CEPH_STATX_INO)
 #endif
 
-static inline UserPerm *hybrid_user_cred2ceph(const struct user_cred *c)
-{
-	return ceph_userperm_new(c->caller_uid, c->caller_gid,
-				 c->caller_glen, c->caller_garray);
-}
-
 /*
  * Export-level config items.
  *
@@ -584,9 +578,11 @@ static fsal_status_t wire_to_host(struct fsal_export *exp_hdl,
 	switch (in_type) {
 	case FSAL_DIGEST_NFSV3:
 	case FSAL_DIGEST_NFSV4:
-		/* Phase 1.2 will define the wire format properly.  For
-		 * now reject so we don't emit garbage handles. */
-		return fsalstat(ERR_FSAL_NOTSUPP, ENOTSUP);
+		/* The wire blob carries hybrid_host_handle (ino, snap,
+		 * fscid).  fsal_obj_handle::lookup_handle will rebuild
+		 * the export-id-tagged key. */
+		fh_desc->len = sizeof(struct hybrid_host_handle);
+		return fsalstat(ERR_FSAL_NO_ERROR, 0);
 	default:
 		return fsalstat(ERR_FSAL_SERVERFAULT, 0);
 	}
@@ -597,12 +593,52 @@ static fsal_status_t create_handle(struct fsal_export *export_pub,
 				   struct fsal_obj_handle **pub_handle,
 				   struct fsal_attrlist *attrs_out)
 {
-	(void)export_pub;
-	(void)desc;
-	(void)pub_handle;
-	(void)attrs_out;
-	/* Phase 1.2 -- needs the wire format defined first. */
-	return fsalstat(ERR_FSAL_NOTSUPP, ENOTSUP);
+	struct hybrid_export *export =
+		container_of(export_pub, struct hybrid_export, export);
+	struct hybrid_host_handle hhdl;
+	struct hybrid_handle *obj = NULL;
+	struct Inode *i = NULL;
+	struct ceph_statx stx;
+	struct inodeno_t ino;
+	UserPerm *perms;
+	int rc;
+
+	*pub_handle = NULL;
+	if (desc->len != sizeof(hhdl))
+		return fsalstat(ERR_FSAL_INVAL, EINVAL);
+	memcpy(&hhdl, desc->addr, sizeof(hhdl));
+
+	/* Stale-handle case: exported FS doesn't match. */
+	if (hhdl.fscid != export->ceph_fscid)
+		return fsalstat(ERR_FSAL_STALE, ESTALE);
+
+	memset(&ino, 0, sizeof(ino));
+	ino.val = hhdl.ino;
+
+	perms = hybrid_user_cred2ceph(&op_ctx->creds);
+	if (!perms)
+		return fsalstat(ERR_FSAL_NOMEM, ENOMEM);
+
+	rc = ceph_ll_lookup_inode(export->cmount, ino, &i);
+	if (rc < 0) {
+		ceph_userperm_destroy(perms);
+		return hybrid2fsal_error(rc);
+	}
+
+	memset(&stx, 0, sizeof(stx));
+	rc = ceph_ll_getattr(export->cmount, i, &stx,
+			     HYBRID_STATX_HANDLE_MASK, /*flags=*/0, perms);
+	ceph_userperm_destroy(perms);
+	if (rc < 0) {
+		(void)ceph_ll_put(export->cmount, i);
+		return hybrid2fsal_error(rc);
+	}
+
+	construct_handle(export, i, &stx, &obj);
+	*pub_handle = &obj->handle;
+	if (attrs_out)
+		hybrid_statx_to_attrs(&stx, attrs_out);
+	return fsalstat(ERR_FSAL_NO_ERROR, 0);
 }
 
 static fsal_status_t get_fs_dynamic_info(struct fsal_export *export_pub,

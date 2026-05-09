@@ -145,6 +145,24 @@ struct hybrid_export {
 	pthread_cond_t sts_cv;
 };
 
+/* Wire-format key for a hybrid handle.  Mirrors FSAL_CEPH: NFS clients
+ * receive a fixed-size opaque blob containing the libcephfs inode
+ * identity (ino + snap) plus the cephfs cluster id (fscid) and the
+ * export id, and re-present it on subsequent operations.  We hash it
+ * to look up the in-memory hybrid_handle. */
+struct hybrid_host_handle {
+	uint64_t ino;
+	uint64_t snap;
+	int64_t fscid;
+} __attribute__((__packed__));
+
+struct hybrid_handle_key {
+	/* hhdl MUST be first so handle_to_key can return &key with the
+	 * host-handle bytes packed at the start. */
+	struct hybrid_host_handle hhdl;
+	uint16_t export_id;
+} __attribute__((__packed__));
+
 /**
  * Per-file handle.  Wraps a libcephfs Inode*; tracks whether the inode
  * is currently a stub (i.e. carries the user.s3files.stub xattr).  The
@@ -161,6 +179,7 @@ struct hybrid_handle {
 	struct Inode *i;		/* libcephfs Inode* */
 	const struct fsal_up_vector *up_ops;
 	struct hybrid_export *export;
+	struct hybrid_handle_key key;
 	struct fsal_share share;
 
 	/* Cached stub state.  Authoritative when stub_checked is true and
@@ -168,6 +187,11 @@ struct hybrid_handle {
 	 * is_stub_locked() before any decision that depends on it. */
 	bool stub_checked;
 	bool is_stub;
+	/* Cached stub-xattr metadata.  Valid only when is_stub == true.
+	 * Populated by hybrid_handle_is_stub on first stub-positive
+	 * check, cleared on hydrate. */
+	uint64_t stub_size;
+	struct timespec stub_mtime;
 };
 
 struct hybrid_state_fd {
@@ -201,6 +225,17 @@ void deconstruct_handle(struct hybrid_handle *obj);
  * as "no expiration known" and refreshes conservatively).  Same
  * semantics as FSAL_RGW::rgw_iso8601_to_time. */
 time_t hybrid_iso8601_to_time(const char *iso);
+
+/* Map a libcephfs ceph_statx into Ganesha's fsal_attrlist.  The
+ * mapping is the FSAL_CEPH subset we care about (POSIX bits +
+ * mtime/ctime/atime); pNFS / sec_label / ACL come later. */
+struct fsal_attrlist;
+void hybrid_statx_to_attrs(const struct ceph_statx *stx,
+			   struct fsal_attrlist *out);
+
+/* Convert op_ctx->creds into a libcephfs UserPerm that the caller
+ * must release with ceph_userperm_destroy().  Returns NULL on OOM. */
+UserPerm *hybrid_user_cred2ceph(const struct user_cred *c);
 
 /* export.c */
 void export_ops_init(struct export_ops *ops);

@@ -24,6 +24,8 @@
 #include <time.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 
 #include "internal.h"
 #include "FSAL/fsal_commonlib.h"
@@ -39,14 +41,27 @@ fsal_status_t hybrid2fsal_error(int errorcode)
 }
 
 /**
- * @brief Convert a ceph_statx into fsal_attrlist (minimal subset).
+ * @brief Convert op_ctx->creds into a libcephfs UserPerm.
  *
- * Phase 1.1 only needs the type / size / mode / mtime fields used by
- * lookup_path's optional attrs_out.  The full mapping lands when
- * getattrs() is wired in Phase 1.2.
+ * Caller must release the returned UserPerm via
+ * ceph_userperm_destroy().  Returns NULL on OOM.
  */
-static void hybrid_statx_to_fsal(const struct ceph_statx *stx,
-				 struct fsal_attrlist *out)
+UserPerm *hybrid_user_cred2ceph(const struct user_cred *c)
+{
+	return ceph_userperm_new(c->caller_uid, c->caller_gid,
+				 c->caller_glen, c->caller_garray);
+}
+
+/**
+ * @brief Convert a ceph_statx into fsal_attrlist.
+ *
+ * The mapping is the FSAL_CEPH subset that matters for the file-API
+ * workloads on top of the hybrid FSAL: type, size, mode, owner/group,
+ * atime/mtime/ctime, nlink, fileid.  Stub-aware size/mtime
+ * substitution happens in handle.c::getattrs, NOT here.
+ */
+void hybrid_statx_to_attrs(const struct ceph_statx *stx,
+			   struct fsal_attrlist *out)
 {
 	if (!out)
 		return;
@@ -61,40 +76,55 @@ static void hybrid_statx_to_fsal(const struct ceph_statx *stx,
 	case S_IFLNK:
 		out->type = SYMBOLIC_LINK;
 		break;
+	case S_IFCHR:
+		out->type = CHARACTER_FILE;
+		break;
+	case S_IFBLK:
+		out->type = BLOCK_FILE;
+		break;
+	case S_IFIFO:
+		out->type = FIFO_FILE;
+		break;
+	case S_IFSOCK:
+		out->type = SOCKET_FILE;
+		break;
 	default:
 		out->type = NO_FILE_TYPE;
 		break;
 	}
 	FSAL_SET_MASK(out->valid_mask, ATTR_SIZE);
 	out->filesize = stx->stx_size;
+	FSAL_SET_MASK(out->valid_mask, ATTR_SPACEUSED);
+	out->spaceused = (uint64_t)stx->stx_blocks * 512;
 	FSAL_SET_MASK(out->valid_mask, ATTR_MODE);
 	out->mode = stx->stx_mode & ~S_IFMT;
 	FSAL_SET_MASK(out->valid_mask, ATTR_OWNER);
 	out->owner = stx->stx_uid;
 	FSAL_SET_MASK(out->valid_mask, ATTR_GROUP);
 	out->group = stx->stx_gid;
-	FSAL_SET_MASK(out->valid_mask, ATTR_MTIME);
-	out->mtime.tv_sec = stx->stx_mtime.tv_sec;
-	out->mtime.tv_nsec = stx->stx_mtime.tv_nsec;
-	FSAL_SET_MASK(out->valid_mask, ATTR_ATIME);
-	out->atime.tv_sec = stx->stx_atime.tv_sec;
-	out->atime.tv_nsec = stx->stx_atime.tv_nsec;
-	FSAL_SET_MASK(out->valid_mask, ATTR_CTIME);
-	out->ctime.tv_sec = stx->stx_ctime.tv_sec;
-	out->ctime.tv_nsec = stx->stx_ctime.tv_nsec;
 	FSAL_SET_MASK(out->valid_mask, ATTR_NUMLINKS);
 	out->numlinks = stx->stx_nlink;
 	FSAL_SET_MASK(out->valid_mask, ATTR_FILEID);
 	out->fileid = stx->stx_ino;
+	FSAL_SET_MASK(out->valid_mask, ATTR_RAWDEV);
+	out->rawdev.major = major(stx->stx_rdev);
+	out->rawdev.minor = minor(stx->stx_rdev);
+	FSAL_SET_MASK(out->valid_mask, ATTR_ATIME);
+	out->atime.tv_sec = stx->stx_atime.tv_sec;
+	out->atime.tv_nsec = stx->stx_atime.tv_nsec;
+	FSAL_SET_MASK(out->valid_mask, ATTR_MTIME);
+	out->mtime.tv_sec = stx->stx_mtime.tv_sec;
+	out->mtime.tv_nsec = stx->stx_mtime.tv_nsec;
+	FSAL_SET_MASK(out->valid_mask, ATTR_CTIME);
+	out->ctime.tv_sec = stx->stx_ctime.tv_sec;
+	out->ctime.tv_nsec = stx->stx_ctime.tv_nsec;
+	FSAL_SET_MASK(out->valid_mask, ATTR_CHANGE);
+	out->change = (uint64_t)stx->stx_ctime.tv_sec * 1000000000ULL +
+		      stx->stx_ctime.tv_nsec;
 }
 
 /**
  * @brief Allocate and initialize a hybrid_handle wrapping an Inode*.
- *
- * Phase 1.1 implements the bare-minimum constructor: it stashes the
- * libcephfs Inode* and the statx in the new handle and registers it
- * with Ganesha.  Phase 1.2 will move getattrs/lookup logic onto the
- * handle and Phase 1.3 will wire open/read with stub-aware copy-up.
  *
  * Caller transfers ownership of `i` (the libcephfs Inode reference)
  * to the handle.
@@ -103,36 +133,62 @@ void construct_handle(struct hybrid_export *export, struct Inode *i,
 		      struct ceph_statx *stx, struct hybrid_handle **obj)
 {
 	struct hybrid_handle *h = gsh_calloc(1, sizeof(struct hybrid_handle));
+	object_file_type_t type;
+
+	switch (stx->stx_mode & S_IFMT) {
+	case S_IFDIR:
+		type = DIRECTORY;
+		break;
+	case S_IFLNK:
+		type = SYMBOLIC_LINK;
+		break;
+	case S_IFCHR:
+		type = CHARACTER_FILE;
+		break;
+	case S_IFBLK:
+		type = BLOCK_FILE;
+		break;
+	case S_IFIFO:
+		type = FIFO_FILE;
+		break;
+	case S_IFSOCK:
+		type = SOCKET_FILE;
+		break;
+	default:
+		type = REGULAR_FILE;
+		break;
+	}
 
 	h->i = i;
 	h->export = export;
-	/* up_ops is a pointer to the export's up_vector; FSAL_CEPH copies it
-	 * onto the handle for convenience.  Mirror that. */
 	h->up_ops = export->export.up_ops;
 	h->stub_checked = false;
 	h->is_stub = false;
+	h->stub_size = 0;
+	memset(&h->stub_mtime, 0, sizeof(h->stub_mtime));
 
-	fsal_obj_handle_init(&h->handle, &export->export,
-			     /* type= */
-			     (stx->stx_mode & S_IFDIR) ? DIRECTORY :
-			     (stx->stx_mode & S_IFLNK) == S_IFLNK ?
-				     SYMBOLIC_LINK :
-				     REGULAR_FILE,
-			     /* allocate_state= */ true);
+	/* Wire-handle key: (ino, snap=0, fscid, export_id) for now.  Snap
+	 * support lands when CephFS snapshot semantics are exposed. */
+	memset(&h->key, 0, sizeof(h->key));
+	h->key.hhdl.ino = stx->stx_ino;
+	h->key.hhdl.snap = 0;
+	h->key.hhdl.fscid = export->ceph_fscid;
+	h->key.export_id = export->export.export_id;
+
+	fsal_obj_handle_init(&h->handle, &export->export, type,
+			     /*allocate_state=*/true);
 	h->handle.obj_ops = &HYBRIDFSM.handle_ops;
 	h->handle.fsid.major = export->ceph_fscid;
 	h->handle.fsid.minor = 0;
 	h->handle.fileid = stx->stx_ino;
 
-	(void)hybrid_statx_to_fsal;	/* silence unused-warning until 1.2 */
 	*obj = h;
 }
 
 /**
  * @brief Tear down a hybrid_handle.
  *
- * Drops the libcephfs Inode reference and frees the handle.  Caller
- * must have already detached the handle from any FSAL lookup caches.
+ * Drops the libcephfs Inode reference and frees the handle.
  */
 void deconstruct_handle(struct hybrid_handle *h)
 {
@@ -148,10 +204,6 @@ void deconstruct_handle(struct hybrid_handle *h)
 
 /**
  * @brief Parse an ISO8601 UTC timestamp into seconds-since-epoch.
- *
- * Mirrors FSAL_RGW::rgw_iso8601_to_time.  Returns 0 on parse failure
- * (callers treat that as "no expiration known" and refresh
- * conservatively).
  */
 time_t hybrid_iso8601_to_time(const char *iso)
 {
